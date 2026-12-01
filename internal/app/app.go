@@ -566,7 +566,22 @@ func New(cfg *config.Config, log *logger.Logger, configPath string) (*App, error
 	// 威胁情报服务用「按配置签名复用的单例」：REST、MCP 工具、定时任务共用
 	// 同一个实例，节流器才不会被复制成多份（否则 VT 的 4 次/分钟会被放大）。
 	// 这里先构造一次，确保启动阶段就把源注册进库。
-	currentThreatIntelService(db, log.Logger)
+	threatIntelSvc := currentThreatIntelService(db, log.Logger)
+
+	// 启动时清一次过期缓存与超期订阅条目。
+	//
+	// 不能只靠定时器：这个进程在运维场景里往往不是常驻的（按需启动、
+	// 机器经常关机），「每天跑一次」的定时任务可能永远等不到触发时机。
+	// 把清理绑在启动上，开多少次就清多少次，总量不会累积；定时器仍然
+	// 留着，供长期运行的部署做日常维护。
+	if cacheN, feedN, merr := threatIntelSvc.Maintain(context.Background()); merr != nil {
+		// 带上已完成的部分计数：能区分「一条没删就失败」和「缓存清完了、订阅那步失败」。
+		log.Logger.Warn("威胁情报启动清理失败",
+			zap.Error(merr), zap.Int64("cache", cacheN), zap.Int64("feed", feedN))
+	} else if cacheN > 0 || feedN > 0 {
+		log.Logger.Info("威胁情报启动清理完成", zap.Int64("cache", cacheN), zap.Int64("feed", feedN))
+	}
+
 	threatIntelHandler := handler.NewThreatIntelHandler(db, func() *threatintel.Service {
 		return currentThreatIntelService(db, log.Logger)
 	}, log.Logger)

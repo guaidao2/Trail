@@ -111,3 +111,113 @@ func TestSyncFeedRejectsWhenAnotherSyncRunning(t *testing.T) {
 		t.Errorf("未启动时不应产生结果或错误：results=%v errs=%v", results, errs)
 	}
 }
+
+// Maintain 是启动时调用的一次性清理。这里验证它真的清掉过期内容、
+// 又不误伤仍然有效的数据——清理写错比不清理更糟。
+func TestMaintainClearsOnlyExpired(t *testing.T) {
+	db := newServiceTestDB(t)
+	svc := NewService(db, Config{FeedTTL: 30 * 24 * time.Hour}, zap.NewNop())
+	if err := svc.EnsureSources(context.Background()); err != nil {
+		t.Fatalf("注册源失败: %v", err)
+	}
+
+	now := time.Now().UTC()
+	past := now.Add(-time.Hour).Format("2006-01-02 15:04:05")
+	future := now.Add(time.Hour).Format("2006-01-02 15:04:05")
+
+	// 两条缓存：一条已过期，一条还有效。
+	if err := db.PutThreatIntelCache(database.ThreatIntelCacheEntry{
+		Source: "internetdb", IndicatorType: "ip", Normalized: "203.0.113.1",
+		Category: database.ThreatCategoryExposure, Verdict: database.ThreatVerdictExposure,
+		ExpiresAt: past,
+	}); err != nil {
+		t.Fatalf("写过期缓存失败: %v", err)
+	}
+	if err := db.PutThreatIntelCache(database.ThreatIntelCacheEntry{
+		Source: "internetdb", IndicatorType: "ip", Normalized: "203.0.113.2",
+		Category: database.ThreatCategoryExposure, Verdict: database.ThreatVerdictExposure,
+		ExpiresAt: future,
+	}); err != nil {
+		t.Fatalf("写有效缓存失败: %v", err)
+	}
+
+	// 两条订阅条目：一条很久以前抓的（超过 30 天保留期），一条是新的。
+	oldFetch := now.Add(-31 * 24 * time.Hour).Format("2006-01-02 15:04:05")
+	if _, err := db.UpsertThreatIntelFeed([]database.ThreatIntelFeedEntry{
+		{Source: "feodo", IndicatorType: "ip", Normalized: "203.0.113.10", Category: "c2", FetchedAt: oldFetch},
+		{Source: "feodo", IndicatorType: "ip", Normalized: "203.0.113.11", Category: "c2"},
+	}); err != nil {
+		t.Fatalf("写订阅条目失败: %v", err)
+	}
+
+	cacheDeleted, feedDeleted, err := svc.Maintain(context.Background())
+	if err != nil {
+		t.Fatalf("清理失败: %v", err)
+	}
+	if cacheDeleted != 1 {
+		t.Errorf("应清掉 1 条过期缓存，实际 %d", cacheDeleted)
+	}
+	if feedDeleted != 1 {
+		t.Errorf("应清掉 1 条超期订阅，实际 %d", feedDeleted)
+	}
+
+	// 有效的那些必须还在。
+	if kept, _ := db.GetThreatIntelCache("internetdb", "ip", "203.0.113.2"); kept == nil {
+		t.Error("未过期的缓存被误删了")
+	}
+	// feed 侧必须断言「留下的是哪一条」，不能只看数量：
+	// 如果清理条件写反（删新的留下旧的），总数仍然是 1，只看 total 抓不住。
+	remaining, total, err := db.ListThreatIntelFeed(database.ThreatIntelFeedFilter{Source: "feodo"}, 10, 0)
+	if err != nil {
+		t.Fatalf("查询订阅条目失败: %v", err)
+	}
+	if total != 1 || len(remaining) != 1 {
+		t.Fatalf("未超期的订阅条目应只保留 1 条，实际 %d", total)
+	}
+	if remaining[0].Normalized != "203.0.113.11" {
+		t.Errorf("留下的应是新抓的那条 203.0.113.11，实际 %q", remaining[0].Normalized)
+	}
+	if gone, _ := db.GetThreatIntelFeedByIndicator("ip", "203.0.113.10"); len(gone) != 0 {
+		t.Errorf("超期条目 203.0.113.10 应被删除，实际仍在")
+	}
+}
+
+// expires_at 为 NULL 的缓存行表示「永不过期」，清理时必须保留。
+// PurgeExpiredThreatIntelCache 用 IS NOT NULL 过滤，这条钉住该语义。
+func TestMaintainKeepsCacheWithoutExpiry(t *testing.T) {
+	db := newServiceTestDB(t)
+	svc := NewService(db, Config{FeedTTL: 30 * 24 * time.Hour}, zap.NewNop())
+	if err := svc.EnsureSources(context.Background()); err != nil {
+		t.Fatalf("注册源失败: %v", err)
+	}
+	if err := db.PutThreatIntelCache(database.ThreatIntelCacheEntry{
+		Source: "internetdb", IndicatorType: "ip", Normalized: "203.0.113.3",
+		Category: database.ThreatCategoryExposure, Verdict: database.ThreatVerdictExposure,
+		// 不设置 ExpiresAt，落库后是 NULL。
+	}); err != nil {
+		t.Fatalf("写无过期缓存失败: %v", err)
+	}
+	if _, _, err := svc.Maintain(context.Background()); err != nil {
+		t.Fatalf("清理失败: %v", err)
+	}
+	if kept, _ := db.GetThreatIntelCache("internetdb", "ip", "203.0.113.3"); kept == nil {
+		t.Error("没有过期时间的缓存行不应被清掉")
+	}
+}
+
+// 没有过期数据时 Maintain 应安静返回 0，不能报错——它挂在启动路径上，
+// 报错会变成每次启动一条警告噪音。
+func TestMaintainOnCleanDatabase(t *testing.T) {
+	db := newServiceTestDB(t)
+	svc := NewService(db, Config{FeedTTL: 30 * 24 * time.Hour}, zap.NewNop())
+	if err := svc.EnsureSources(context.Background()); err != nil {
+		t.Fatalf("注册源失败: %v", err)
+	}
+	cacheDeleted, feedDeleted, err := svc.Maintain(context.Background())
+	if err != nil {
+		t.Fatalf("空库清理不应报错: %v", err)
+	}
+	if cacheDeleted != 0 || feedDeleted != 0 {
+		t.Errorf("空库不应删除任何东西，实际 cache=%d feed=%d", cacheDeleted, feedDeleted)
+	}
+}

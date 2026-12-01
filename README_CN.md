@@ -4,7 +4,7 @@
 
 # 溯痕（CyberstrikeAI 蓝队版）
 
-> 英文名 **Trail** · 仓库 `guaidao2/Trail` · 版本 **v1.4.0**
+> 英文名 **Trail** · 仓库 `guaidao2/Trail` · 版本 **v1.4.1**
 
 [中文](README_CN.md) | [English](README.md)
 

@@ -857,3 +857,5 @@ CREATE UNIQUE INDEX idx_threat_intel_feed_unique ON threat_intel_feed(source, in
 CREATE INDEX idx_threat_intel_feed_type ON threat_intel_feed(indicator_type);
 CREATE INDEX idx_threat_intel_feed_category ON threat_intel_feed(category);
 CREATE INDEX idx_threat_intel_feed_source ON threat_intel_feed(source);
+-- 启动时按 fetched_at 清理超期条目，没有这条索引会整表扫描。
+CREATE INDEX idx_threat_intel_feed_fetched ON threat_intel_feed(fetched_at);

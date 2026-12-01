@@ -4,7 +4,7 @@
 
 # Trail (CyberstrikeAI Blue)
 
-> Chinese name **溯痕** · repository `guaidao2/Trail` · version **v1.4.0**
+> Chinese name **溯痕** · repository `guaidao2/Trail` · version **v1.4.1**
 
 [中文](README_CN.md) | [English](README.md)
 
